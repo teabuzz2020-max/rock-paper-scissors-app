@@ -1,12 +1,24 @@
 from flask import Flask, jsonify, request, send_from_directory, Response
 import base64
+import logging
 import os
 import random
 import sqlite3
+import time
 from datetime import date
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 DB_PATH = os.path.join(os.path.dirname(__file__), "player_stats.db")
+TABLE_NAME = os.environ.get("STATS_TABLE", "stats")
+ADD_INDEX_IF_MISSING = os.environ.get("STATS_ADD_INDEX_IF_MISSING", "false").lower() in ("1", "true", "yes", "on")
+LOG_PATH = os.path.join(os.path.dirname(__file__), "app.log")
+
+logger = logging.getLogger("rock_paper_scissors")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.FileHandler(LOG_PATH)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
 
 CHOICES = ["rock", "paper", "scissors"]
 WINNING_PAIRS = {
@@ -25,71 +37,93 @@ def get_db_connection():
 def init_db():
     conn = get_db_connection()
     conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS stats (
-            player_name TEXT PRIMARY KEY,
-            total_wins INTEGER DEFAULT 0,
-            total_losses INTEGER DEFAULT 0,
-            total_draws INTEGER DEFAULT 0,
-            today_wins INTEGER DEFAULT 0,
-            today_losses INTEGER DEFAULT 0,
-            today_draws INTEGER DEFAULT 0,
-            today_date TEXT
+        f"""
+        CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            player_name TEXT NOT NULL,
+            day_date TEXT NOT NULL,
+            wins INTEGER DEFAULT 0,
+            losses INTEGER DEFAULT 0,
+            draws INTEGER DEFAULT 0
         )
         """
     )
+    if ADD_INDEX_IF_MISSING:
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{TABLE_NAME}_player_name ON {TABLE_NAME}(player_name)"
+        )
     conn.commit()
     conn.close()
 
 
-def get_player_row(player_name):
+def get_player_day_row(player_name, day_date):
     conn = get_db_connection()
     row = conn.execute(
-        "SELECT * FROM stats WHERE player_name = ?", (player_name,) 
+        f"SELECT * FROM {TABLE_NAME} WHERE player_name = ? AND day_date = ?",
+        (player_name, day_date),
     ).fetchone()
     conn.close()
     return row
 
 
-def create_player(player_name):
-    today = date.today().isoformat()
+def ensure_player_day_row(player_name, day_date):
     conn = get_db_connection()
     conn.execute(
-        "INSERT OR IGNORE INTO stats (player_name, today_date) VALUES (?, ?)" ,
-        (player_name, today),
+        f"INSERT OR IGNORE INTO {TABLE_NAME} (player_name, day_date) VALUES (?, ?)",
+        (player_name, day_date),
     )
     conn.commit()
     conn.close()
+
+
+def update_player_day_stats(player_name, day_date, wins=0, losses=0, draws=0):
+    conn = get_db_connection()
+    conn.execute(
+        f"UPDATE {TABLE_NAME} SET wins = wins + ?, losses = losses + ?, draws = draws + ? WHERE player_name = ? AND day_date = ?",
+        (wins, losses, draws, player_name, day_date),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_or_create_player_day_row(player_name, day_date):
+    ensure_player_day_row(player_name, day_date)
+    return get_player_day_row(player_name, day_date)
+
+
+def get_all_time_totals(player_name):
+    conn = get_db_connection()
+    totals = conn.execute(
+        f"SELECT SUM(wins) AS total_wins, SUM(losses) AS total_losses, SUM(draws) AS total_draws FROM {TABLE_NAME} WHERE player_name = ?",
+        (player_name,),
+    ).fetchone()
+    conn.close()
+
+    return {
+        "total_wins": totals["total_wins"] or 0,
+        "total_losses": totals["total_losses"] or 0,
+        "total_draws": totals["total_draws"] or 0,
+    }
+
+
+def log_db_load(player_name, elapsed_ms):
+    logger.info(f"player={player_name} table={TABLE_NAME} db_load_ms={elapsed_ms:.2f}")
 
 
 def normalize_player(player_name):
     return player_name.strip()
 
 
-def refresh_daily_stats(row):
-    today = date.today().isoformat()
-    if row["today_date"] != today:
-        conn = get_db_connection()
-        conn.execute(
-            "UPDATE stats SET today_wins = 0, today_losses = 0, today_draws = 0, today_date = ? WHERE player_name = ?",
-            (today, row["player_name"]),
-        )
-        conn.commit()
-        conn.close()
-        row = get_player_row(row["player_name"])
-    return row
-
-
-def row_to_stats(row):
+def row_to_stats(day_row, totals):
     return {
-        "player_name": row["player_name"],
-        "total_wins": row["total_wins"],
-        "total_losses": row["total_losses"],
-        "total_draws": row["total_draws"],
-        "today_wins": row["today_wins"],
-        "today_losses": row["today_losses"],
-        "today_draws": row["today_draws"],
-        "today_date": row["today_date"],
+        "player_name": day_row["player_name"],
+        "total_wins": totals["total_wins"],
+        "total_losses": totals["total_losses"],
+        "total_draws": totals["total_draws"],
+        "today_wins": day_row["wins"],
+        "today_losses": day_row["losses"],
+        "today_draws": day_row["draws"],
+        "today_date": day_row["day_date"],
     }
 
 
@@ -105,10 +139,15 @@ def player():
     if not player_name:
         return jsonify({"error": "Player name is required."}), 400
 
-    create_player(player_name)
-    row = get_player_row(player_name)
-    row = refresh_daily_stats(row)
-    return jsonify(row_to_stats(row))
+    today = date.today().isoformat()
+    ensure_player_day_row(player_name, today)
+
+    start = time.perf_counter()
+    day_row = get_player_day_row(player_name, today)
+    totals = get_all_time_totals(player_name)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    log_db_load(player_name, elapsed_ms)
+    return jsonify(row_to_stats(day_row, totals))
 
 
 @app.route("/api/play", methods=["POST"])
@@ -122,67 +161,34 @@ def play():
     if player_choice not in CHOICES:
         return jsonify({"error": "Invalid choice."}), 400
 
-    create_player(player_name)
-    row = get_player_row(player_name)
-    row = refresh_daily_stats(row)
+    today = date.today().isoformat()
+    ensure_player_day_row(player_name, today)
+
+    if player_choice == "rock":
+        pass
 
     computer_choice = random.choice(CHOICES)
     if player_choice == computer_choice:
         result = "draw"
+        update_player_day_stats(player_name, today, draws=1)
     elif (player_choice, computer_choice) in WINNING_PAIRS:
         result = "win"
+        update_player_day_stats(player_name, today, wins=1)
     else:
         result = "lose"
+        update_player_day_stats(player_name, today, losses=1)
 
-    totals = {
-        "total_wins": row["total_wins"],
-        "total_losses": row["total_losses"],
-        "total_draws": row["total_draws"],
-        "today_wins": row["today_wins"],
-        "today_losses": row["today_losses"],
-        "today_draws": row["today_draws"],
-    }
-
-    if result == "win":
-        totals["total_wins"] += 1
-        totals["today_wins"] += 1
-    elif result == "lose":
-        totals["total_losses"] += 1
-        totals["today_losses"] += 1
-    else:
-        totals["total_draws"] += 1
-        totals["today_draws"] += 1
-
-    conn = get_db_connection()
-    conn.execute(
-        "UPDATE stats SET total_wins = ?, total_losses = ?, total_draws = ?, today_wins = ?, today_losses = ?, today_draws = ? WHERE player_name = ?",
-        (
-            totals["total_wins"],
-            totals["total_losses"],
-            totals["total_draws"],
-            totals["today_wins"],
-            totals["today_losses"],
-            totals["today_draws"],
-            player_name,
-        ),
-    )
-    conn.commit()
-    conn.close()
+    start = time.perf_counter()
+    day_row = get_player_day_row(player_name, today)
+    totals = get_all_time_totals(player_name)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    log_db_load(player_name, elapsed_ms)
 
     return jsonify({
         "player": player_choice,
         "computer": computer_choice,
         "result": result,
-        "stats": {
-            "player_name": player_name,
-            "total_wins": totals["total_wins"],
-            "total_losses": totals["total_losses"],
-            "total_draws": totals["total_draws"],
-            "today_wins": totals["today_wins"],
-            "today_losses": totals["today_losses"],
-            "today_draws": totals["today_draws"],
-            "today_date": row["today_date"],
-        },
+        "stats": row_to_stats(day_row, totals),
     })
 
 
